@@ -72,29 +72,28 @@ make_reaction_spec(PseudoReactionType type,
     spec.reaction_str = fmt::format("{}{} -> {}", atoms_per_molecule,
                                     species_group.neutral, species_group.molecule);
     spec.target_species = species_group.molecule;
+    spec.limiting_species = species_group.neutral;
     return spec;
   }
   case PseudoReactionType::recombination:
     spec.reaction_str = fmt::format("{} + {} -> {}", species_group.ion, electron_lbl,
                                     species_group.neutral);
     spec.target_species = species_group.neutral;
+    spec.limiting_species = species_group.ion;
     spec.boost_species = species_group.molecule;
     return spec;
   case PseudoReactionType::ionization:
     spec.reaction_str = fmt::format("{} -> {} + {}", species_group.neutral,
                                     species_group.ion, electron_lbl);
     spec.target_species = species_group.ion;
-    spec.gate_species = species_group.neutral;
+    spec.limiting_species = species_group.neutral;
     return spec;
   case PseudoReactionType::external_src:
     // N.B. Since no species in this reaction has a -ve pop. change, Reaction::transform_impl doesn't add momentum and energy sources.
     // These are added in PseudoReaction::transform_additional instead, unless turned off with external_src_mom_energy_enabled=false.
     spec.reaction_str = fmt::format("{} -> 2{}", species_group.ion, species_group.ion);
     spec.target_species = species_group.ion;
-    if (!species_group.neutral.empty()) {
-      spec.boost_species = species_group.neutral;
-      spec.boost_requires_deficit = true;
-    }
+    spec.limiting_species = species_group.neutral;
     return spec;
   }
   throw BoutException("Unhandled PseudoReactionType in make_reaction_spec()");
@@ -348,8 +347,10 @@ void LowNSources::instantiate_reactions() {
     // Configure all other settings in a PseudoReactionSpec struct
     spec.density_threshold = this->density_thresholds.at(spec.target_species);
     spec.timescale = this->timescale;
-    spec.gate_species_threshold =
-        spec.gate_species.empty() ? 0.0 : this->density_thresholds.at(spec.gate_species);
+    spec.limiting_species_threshold =
+        spec.limiting_species.empty()
+            ? 0.0
+            : this->density_thresholds.at(spec.limiting_species);
     spec.boost_species_threshold = spec.boost_species.empty()
                                        ? 0.0
                                        : this->density_thresholds.at(spec.boost_species);
@@ -366,7 +367,7 @@ void LowNSources::instantiate_reactions() {
     // Permissions
     // Read access to densities referenced in the reaction spec
     for (const auto& species_name :
-         {spec.target_species, spec.gate_species, spec.boost_species}) {
+         {spec.target_species, spec.limiting_species, spec.boost_species}) {
       if (!species_name.empty()) {
         setPermissions(readOnly(fmt::format("species:{}:density", species_name)));
       }
@@ -425,15 +426,15 @@ void LowNSources::populate_reaction_defs() const {
     append_reaction_def_if_present(groups.ion, groups.neutral,
                                    PseudoReactionType::recombination,
                                    this->reaction_defs);
-    // Ionization restores the ion population, with smooth suppression when neutrals are depleted.
+    // Ionization restores deficient ions when neutrals have a higher fractional density
     append_reaction_def_if_present(groups.neutral, groups.ion,
                                    PseudoReactionType::ionization, this->reaction_defs);
-    // Association restores the molecule population.
+    // Association restores deficient molecules when atoms have a higher fractional density
     append_reaction_def_if_present(groups.neutral, groups.molecule,
                                    PseudoReactionType::association, this->reaction_defs);
     if (!groups.neutral.empty()) {
       // If both neutrals and ions are present, the external ion source is enabled only when BOTH are depleted.
-      // It is boosted by the level of neutral depletion.
+      // Its rate scales with the ion deficit and tapers to zero near either threshold
       append_reaction_def_if_present(groups.ion, groups.neutral,
                                      PseudoReactionType::external_src,
                                      this->reaction_defs);

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 
 # A simple 1D test that starts several species below their respective density thresholds for low-n source activation.
-# In postprocessing, check that the sources activated at all of the grid locations and times expected from the design.
+# In postprocessing, check that sources activate as expected and that all species recover to at least 98% of their respective threshold values
 #
 # Note that the correctness of source values (as opposed to just source activation state) is checked by the unit tests.
 
@@ -21,52 +21,14 @@ data_path = data_dir / "BOUT.dmp.0.nc"
 # (tends to be slow, so disabled by default)
 debug = False
 
-# molecules aren't included in this test, so skip association source checks
-skip_checks_for_types = ["association"]
-
 
 # =============================================================================
 # Helper functions
-def compute_trigger_mask(
-    ds,
-    target_species,
-    gate_species="",
-    boost_species="",
-    require_boost_sp_deficit=False,
-):
-    """Find data points (over whole grid and at all times) where the trigger conditions for a source are expected to be satisfied."""
-
-    floor_to_th_fac = ds.options["low_n_sources"]["floor_factor"]
-    ntarget = get_density(ds, target_species, "target")
-    target_th = (
-        ds.options[target_species].as_dict().get("density_floor", 1e-7)
-        * floor_to_th_fac
-    )
-    # Assemble mask identifying data points where the source should trigger
-    should_trigger = ntarget < target_th
-
-    # Apply gate condition if one was specified
-    if gate_species:
-        ngate = get_density(ds, gate_species, "gate")
-        ngate_th = (
-            ds.options[gate_species].as_dict().get("density_floor", 1e-7)
-            * floor_to_th_fac
-        )
-        should_trigger &= ngate > ngate_th
-
-    # Apply boost condition if specified
-    if boost_species:
-        nboost = get_density(ds, boost_species, "boost")
-        boost_th = (
-            ds.options[boost_species].as_dict().get("density_floor", 1e-7)
-            * floor_to_th_fac
-        )
-        # Boost is ignored for now unless require_boost_sp_deficit=true
-        # Could check the exact value of the source in future?
-        if require_boost_sp_deficit:
-            should_trigger &= nboost < boost_th
-
-    return should_trigger.compute()
+def density_fraction(ds, species):
+    """Return the density divided by its low-density source threshold."""
+    floor_factor = ds.options["low_n_sources"]["floor_factor"]
+    floor = ds.options[species].as_dict().get("density_floor", 1e-7)
+    return np.asarray(ds[f"N{species}"].values) / (floor * floor_factor)
 
 
 def end_test(success, msg="", err_code=1):
@@ -92,15 +54,6 @@ def fail_on_missing_exec():
 
 def fail_test(**kws):
     end_test(False, **kws)
-
-
-def get_density(ds, species, sp_type):
-    """Get the density of a species from the dataset, checking that the species exists first"""
-    if species not in ds.options:
-        print(f"ERROR: '{sp_type}' species [{species}] not found in output file")
-        print("WOULD FAIL TEST")
-    density_fld = f"N{species}"
-    return ds[density_fld]
 
 
 # =============================================================================
@@ -139,39 +92,28 @@ if strategy_used not in valid_strategies:
 # Exclude guards
 ds = ds.isel(pos=slice(2, -2))
 
-# For each element/isotope, compute a mask that identifies data points where a low-n source should trigger,
-# then check that the source diagnostic is +ve at those points and zero elsewhere.
+# Check for positive source diagnostics away from the cutoff and zero at inactive points
 for atom_sp in ["d", "t"]:
     ion_sp = f"{atom_sp}+"
-    mol_sp = f"{atom_sp}2"
-    for src_type in ["association", "recombination", "ionization", "external_src"]:
-        # Set trigger species, thresholds based on source type
-        if src_type in skip_checks_for_types:
-            continue
-        if src_type == "association":
-            target_sp = mol_sp
-        elif src_type == "recombination":
-            target_sp = atom_sp
-        else:
-            target_sp = ion_sp
-        gate_sp = atom_sp if src_type == "ionization" else ""
-        boost_sp = atom_sp if src_type == "external_src" else ""
-        require_boost_sp_deficit = src_type == "external_src"
+    atom_fraction = density_fraction(ds, atom_sp)
+    ion_fraction = density_fraction(ds, ion_sp)
 
-        # Identify data points where the source should trigger
-        trigger_mask = compute_trigger_mask(
-            ds,
-            target_sp,
-            gate_sp,
-            boost_sp,
-            require_boost_sp_deficit=require_boost_sp_deficit,
-        )
+    for species, fraction in ((atom_sp, atom_fraction), (ion_sp, ion_fraction)):
+        minimum = np.min(fraction[-1])
+        if not np.isfinite(minimum) or minimum < 0.98:
+            print(f"  ERROR: {species} reaches only {minimum:.2%} of threshold")
+            success = False
 
-        # Only source activation is tested here. See associated unit tests for source magnitude checks.
+    for src_type, target_sp, target_deficit, drive in (
+        ("recombination", atom_sp, 1.0 - atom_fraction, ion_fraction - atom_fraction),
+        ("ionization", ion_sp, 1.0 - ion_fraction, atom_fraction - ion_fraction),
+        ("external_src", ion_sp, 1.0 - ion_fraction, 1.0 - atom_fraction),
+    ):
         source_name = f"S{target_sp}_low-n_{src_type}"
         source = np.asarray(ds[source_name].values)
-        active_mask = np.asarray(trigger_mask, dtype=bool)
-        inactive_mask = ~active_mask
+        inactive_mask = (target_deficit <= 0.0) | (drive <= 0.0)
+        # A flat exponential ramp can underflow for very small positive arguments
+        active_mask = (target_deficit >= 1e-4) & (drive >= 1e-4)
 
         source_state_correct = np.all(np.isfinite(source))
         source_state_correct &= np.all(source >= 0.0)

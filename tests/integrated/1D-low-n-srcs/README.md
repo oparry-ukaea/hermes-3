@@ -5,5 +5,4 @@ The only top-level components are the species "t", "t+", "d", "d+" and "e"; and 
 Density, pressure and momentum are evolved for all species with no-flow boundaries.
 All species densities are started at values that trigger the low-n sources, restoring each to its respective threshold (10x the species-specific density floor, by default.)
 
-The test checks that each source is strictly positive wherever its activation conditions hold,
-and exactly zero everywhere else. Checking of source magnitudes is left up to the unit tests.
+The test checks that each species density reaches at least 98% of its threshold in every interior cell at the final output. It also checks that sources activate when expected. Comparison between test, allowing for underflow very close to a smooth cutoff.

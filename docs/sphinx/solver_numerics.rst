@@ -497,8 +497,22 @@ The activation threshold for each source is the :code:`density_floor` of its tar
 species multiplied by a :code:`floor_factor` (default :code:`10`). Below this density,
 the pseudo-reaction adds density sources and sinks to the participating species,
 together with the associated momentum and energy transfers. They do not impose a
-hard lower bound on density. The unmodified reaction rate is zero at or above the
-target threshold and, below it, is
+hard lower bound on density. For a conversion between a donor and target species,
+the source varies smoothly with the difference in their fractional densities.
+Define :math:`f_s = n_s / n_{s,\mathrm{thresh}}` and let :math:`G(x)` rise
+smoothly from zero at :math:`x=0` to one at :math:`x=0.01`. The rate before
+any molecular boost is
+
+.. math::
+
+   R = \frac{4 (f_{\mathrm{donor}} - f_{\mathrm{target}})}
+            {\tau (\nu / n_{\mathrm{donor,thresh}} + 1 / n_{\mathrm{target,thresh}})}
+       G(f_{\mathrm{donor}} - f_{\mathrm{target}}) G(1 - f_{\mathrm{target}})
+
+where :math:`\nu` is the number of donor particles consumed per target particle
+produced. Each conversion stops at zero donor density for nonnegative densities
+and positive thresholds. External injection into a pair uses the two deficits
+as described below. With no neutral species, the injection rate is
 
 .. math::
 
@@ -533,32 +547,30 @@ strings in parentheses for a simulation including :math:`H`, :math:`H^+`, :math:
 
   * Restores depleted neutral species, consuming ions and electrons.
   * ``Available when`` a neutral and its (singly charged, positive) ion are present; an electron species is also required in the simulation state.
-  * ``Triggered when`` the neutral (atom or molecule) population falls below its threshold.
+  * ``Triggered when`` the neutral (atom or molecule) population is deficient and the ion has a higher fraction of its own threshold.
   * ``Boosted when`` the product species is an atom and the corresponding molecular species (if present) is also depleted.
 
 * **Ionisation** (:math:`H \to H^+ + e` and :math:`H_2 \to H_2^+ + e`):
 
   * Restores depleted ion species, consuming some neutrals.
   * ``Available when`` at least one pair of neutral and ion species are present in the simulation.
-  * ``Triggered when`` the ion population falls below its threshold.
-  * ``Disabled when`` the neutral reactant's density is below its threshold. The rate ramps up
-    smoothly to full strength between 1 and 1.2 times that threshold.
+  * ``Triggered when`` the ion population is deficient and the neutral has a higher fraction of its own threshold.
 
 * **Association** (:math:`2H \to H_2`):
 
   * Restores depleted molecules, consuming atoms.
   * ``Available when`` at least one pair of atom and molecule species are present in the simulation.
-  * ``Triggered when`` the molecular population falls below its threshold.
+  * ``Triggered when`` the molecular population is deficient and atoms are at a higher fraction of their own threshold.
+  * The rate accounts for the number of atoms consumed per molecule. If the atomic threshold is nonpositive, the molecular threshold serves as the atomic reference density.
 
 * **External ion source** (represented internally as :math:`H^+ \to 2H^+` and :math:`H_2^+ \to 2H_2^+`):
 
   * Adds ions to the system (introduces a net source of nuclei and mass).
   * ``Available when`` at least one ion species is present in the simulation.
   * ``Triggered only as a last resort when`` the ion and corresponding neutral populations are simultaneously below their thresholds.
-  * Smoothly reduces to zero as the neutral density rises from 0.8 to 1 times its threshold.
+  * Scales with the ion deficit, with a smooth taper to zero over the last 1% below either threshold.
   * If the corresponding neutral species is not present, the external source is triggered solely by ion deficit.
   * Adds momentum and thermal energy at the local ion velocity and temperature. These terms can be disabled with :code:`external_src_mom_energy_enabled = false`.
-  * ``Boosted when`` a corresponding neutral species is included in the simulation and is also depleted.
 
 Note that, for now, only singly charged positive ions can be included in pseudo-reactions, other charge states are ignored with a warning.
 
@@ -567,8 +579,12 @@ Choosing the restoration timescale
 
 The :code:`timescale` option controls how rapidly pseudo-reactions restore species densities towards
 their threshold(s). User-supplied values must be in normalised code units; the default corresponds
-to :math:`10^{-5}` s. Neglecting gates, boosts, or competing terms, :code:`timescale` is the
-e-folding time for the target deficit reduction. When setting this option, aim for a timescale short
+to :math:`10^{-5}` s. Ionisation, recombination and association relax the difference in fractional densities
+on :code:`timescale / 4` before tapering and any molecular boost. The paired external source scales
+as twice the sum of the thresholds divided by :code:`timescale`, multiplied by the fractional ion
+deficit and the two tapers. Ion-neutral pairs with a nonpositive threshold use the deficit-based rates.
+For ion-only injection, :code:`timescale` is the
+e-folding time for reduction of the target deficit. When setting this option, aim for a timescale short
 enough that pseudo-reactions are able to compete with physical reactions in the low-density regime
 where they are triggered, but not so short that they behave like a hard density floor, which may
 increase stiffness and worsen solver convergence.

@@ -7,6 +7,7 @@
 #include <bout/output.hxx>
 #include <algorithm>
 #include <cmath>
+#include <utility>
 
 using ReactionDefs = std::vector<hermes::LowNSources::ReactionDef>;
 
@@ -382,11 +383,11 @@ TEST_F(LowNSourcesTest, ParticleConservingSourceMagnitudes) {
   const BoutReal inv_boost =
       0.01 + 0.99 / (1.0 + std::exp(-(mol_thresh_ratio - 0.505) / 0.01));
   const BoutReal recomb_boost_fac = 1.0 / inv_boost;
-  const BoutReal recomb_rate = ((nth - natom) / timescale) * recomb_boost_fac;
+  const BoutReal recomb_rate = 2.0 * (nion - natom) / timescale * recomb_boost_fac;
   // Ions are depleted by recombination
   const BoutReal expected_ion_source = -recomb_rate;
-  // Molecules are boosted by association; source only depends on molecule deficit
-  const BoutReal expected_mol_source = (nth - nmol) / timescale;
+  // Association responds to the difference in fractional atom and molecule densities
+  const BoutReal expected_mol_source = 4.0 * (natom - nmol) / (3.0 * timescale);
   // Atoms are boosted by recombination, but depleted by association - need to subtract the molecule source
   //  (association consumes two atoms to make one molecule, so the atom loss is 2x the molecule source)
   const BoutReal atom_loss_to_association = 2 * expected_mol_source;
@@ -405,6 +406,35 @@ TEST_F(LowNSourcesTest, ParticleConservingSourceMagnitudes) {
   EXPECT_DOUBLE_EQ(first_interior_value(ion_source), expected_ion_source);
   EXPECT_DOUBLE_EQ(first_interior_value(mol_source), expected_mol_source);
   EXPECT_DOUBLE_EQ(first_interior_value(atom_source), expected_atom_source);
+}
+
+/**
+ * @brief Check association at zero donor density, equal fractions and a positive drive
+ */
+TEST_F(LowNSourcesTest, AssociationRequiresHigherAtomicFraction) {
+  auto options = make_test_options(1e-7, 1e-7, 2e-7, "standard", "low_n_sources, d, d2");
+  hermes::LowNSources component("low_n_sources", options);
+  const BoutReal atom_threshold =
+      1e-7 * options["low_n_sources"]["floor_factor"].as<BoutReal>();
+  const BoutReal timescale = options["low_n_sources"]["timescale"].as<BoutReal>();
+  for (const BoutReal atom_fraction : {0.0, 0.25, 0.5}) {
+    SCOPED_TRACE(atom_fraction);
+    Options state;
+    set_state(state, atom_fraction * atom_threshold, 0.0, 0.5 * atom_threshold);
+    component.transform(state);
+    auto& atom = state["species"][atom_species];
+    auto& molecule = state["species"][mol_species];
+    if (atom_fraction <= 0.25) {
+      EXPECT_FALSE(atom.isSet("density_source"));
+      EXPECT_FALSE(molecule.isSet("density_source"));
+    } else {
+      const BoutReal expected_rate = 0.4 * atom_threshold / timescale;
+      EXPECT_NEAR(first_interior_value(get<Field3D>(molecule["density_source"])),
+                  expected_rate, 1e-15);
+      EXPECT_NEAR(first_interior_value(get<Field3D>(atom["density_source"])),
+                  -2.0 * expected_rate, 1e-15);
+    }
+  }
 }
 
 /**
@@ -430,7 +460,7 @@ TEST_F(LowNSourcesTest, MomentumEnergySources) {
 
   // Calc expected source sizes
   BoutReal expected_rate =
-      (nth - nmol) / options["low_n_sources"]["timescale"].as<BoutReal>();
+      4.0 * (natom - nmol) / (3.0 * options["low_n_sources"]["timescale"].as<BoutReal>());
   const int atom_pop_change = -2;
   const int mol_pop_change = 1;
   const BoutReal atom_mass = get<BoutReal>(state["species"][atom_species]["AA"]);
@@ -553,7 +583,8 @@ TEST_F(LowNSourcesTest, PseudoReactionsUseConfiguredElectronSpecies) {
         density_floor * lownsrc_options["floor_factor"].as<BoutReal>();
     const BoutReal density_above_threshold = 2.0 * density_threshold;
     const BoutReal density_below_threshold = 0.75 * density_threshold;
-    const BoutReal expected_rate = (density_threshold - density_below_threshold)
+    const BoutReal expected_rate = 2.0
+                                   * (density_above_threshold - density_below_threshold)
                                    / lownsrc_options["timescale"].as<BoutReal>();
     hermes::LowNSources component("low_n_sources", options);
 
@@ -602,11 +633,7 @@ TEST_F(LowNSourcesTest, QuasineutralIonInjectionRequiresEvolvedElectrons) {
 }
 
 /**
- * @brief Check that source sizes are as expected when the ion density is low, particularly the effect of the external ion source.
- * @details Three scenarios:
- * 1. nion is low, natom is above its threshold (no external source, ionisation boosts ions)
- * 2. nion is low, natom is somewhat below its threshold (external source of ions enabled, ionisation off, recombination boosts atoms)
- * 3. nion is low, natom is further below its threshold (stronger external source of ions, ionisation off, recombination boosts atoms)
+ * @brief Check the paired external source and exchange for depleted ions
  */
 TEST_F(LowNSourcesTest, EffectOfExternalIonSource) {
   // Set up a component; same floor for all species
@@ -616,77 +643,49 @@ TEST_F(LowNSourcesTest, EffectOfExternalIonSource) {
 
   // Same density threshold for all species
   const BoutReal nth = nfloor * options["low_n_sources"]["floor_factor"].as<BoutReal>();
+  const BoutReal timescale = options["low_n_sources"]["timescale"].as<BoutReal>();
 
   // Ion density is always below threshold, molecules always above.
-  const BoutReal nion = 1e-2 * nth;
+  const BoutReal nion = 0.5 * nth;
   const BoutReal nmol = 10 * nth;
+  for (const auto& [atom_fraction, injection_gate] :
+       {std::make_pair(1.5, 0.0), std::make_pair(1.0, 0.0), std::make_pair(0.995, 0.5),
+        std::make_pair(0.75, 1.0), std::make_pair(0.25, 1.0)}) {
+    SCOPED_TRACE(atom_fraction);
+    const BoutReal natom = atom_fraction * nth;
+    Options state;
+    set_state(state, natom, nion, nmol);
+    component.transform(state);
+    const BoutReal ion_source = first_interior_value(
+        get<Field3D>(state["species"][ion_species]["density_source"]));
+    const BoutReal atom_source = first_interior_value(
+        get<Field3D>(state["species"][atom_species]["density_source"]));
 
-  // ==========================================================================
-  // Transform a state where the atomic density is above its threshold and extract sources
-  const BoutReal natom = 10 * nth;
-  Options no_natom_deficit_result;
-  set_state(no_natom_deficit_result, natom, nion, nmol);
-  component.transform(no_natom_deficit_result);
-  const Field3D no_natom_deficit_ion_src =
-      get<Field3D>(no_natom_deficit_result["species"][ion_species]["density_source"]);
-  const Field3D no_natom_deficit_atom_src =
-      get<Field3D>(no_natom_deficit_result["species"][atom_species]["density_source"]);
-
-  // Only (pseudo-)ionisation should be active
-  // => Expect -ve atom source
-  EXPECT_LT(first_interior_value(no_natom_deficit_atom_src), 0.0);
-  // => Expect +ve ion source with the same magnitude
-  EXPECT_DOUBLE_EQ(first_interior_value(no_natom_deficit_ion_src),
-                   -1 * first_interior_value(no_natom_deficit_atom_src));
-
-  // ==========================================================================
-  // Transform a state where the atomic density is 10x lower than the threshold and extract sources
-  const BoutReal small_deficit_natom = 1e-1 * nth;
-  Options small_natom_deficit_result;
-  set_state(small_natom_deficit_result, small_deficit_natom, nion, nmol);
-  component.transform(small_natom_deficit_result);
-  const Field3D small_natom_deficit_ion_src =
-      get<Field3D>(small_natom_deficit_result["species"][ion_species]["density_source"]);
-  const Field3D small_natom_deficit_atom_src =
-      get<Field3D>(small_natom_deficit_result["species"][atom_species]["density_source"]);
-
-  // Both (pseudo-)recombination and the external ion source should be active
-  // => Expect +ve atom source
-  EXPECT_GT(first_interior_value(small_natom_deficit_atom_src), 0.0);
-
-  // Expect +ve ion source too, because external source has been boosted to facilitate recombination
-  EXPECT_GT(first_interior_value(small_natom_deficit_ion_src), 0.0);
-
-  // ==========================================================================
-  // Transform a state where the atomic density is 100x lower than the threshold and extract sources
-  const BoutReal large_deficit_natom = 1e-2 * nth;
-  Options large_natom_deficit_result;
-  set_state(large_natom_deficit_result, large_deficit_natom, nion, nmol);
-  component.transform(large_natom_deficit_result);
-  const Field3D large_natom_deficit_ion_src =
-      get<Field3D>(large_natom_deficit_result["species"][ion_species]["density_source"]);
-  const Field3D large_natom_deficit_atom_src =
-      get<Field3D>(large_natom_deficit_result["species"][atom_species]["density_source"]);
-
-  // Both (pseudo-)recombination and the external ion source should be active.
-  // The external source should be boosted relative to the previous case.
-  // => Expect +ve atom source
-  EXPECT_GT(first_interior_value(large_natom_deficit_atom_src), 0.0);
-
-  // Both atom deficits saturate the sigmoid boost near 100x. Check net sources;
-  // ionisation is disabled below the atom density threshold.
-  const BoutReal timescale = options["low_n_sources"]["timescale"].as<BoutReal>();
-  for (const auto& [atom_density, ion_source, atom_source] :
-       {std::make_tuple(small_deficit_natom, small_natom_deficit_ion_src,
-                        small_natom_deficit_atom_src),
-        std::make_tuple(large_deficit_natom, large_natom_deficit_ion_src,
-                        large_natom_deficit_atom_src)}) {
-    const BoutReal ratio = atom_density / nth;
-    const BoutReal inv_boost = 0.01 + 0.99 / (1.0 + std::exp(-(ratio - 0.505) / 0.01));
-    const BoutReal external_rate = (nth - nion) / timescale / inv_boost;
-    const BoutReal recombination_rate = (nth - atom_density) / timescale;
-    EXPECT_NEAR(first_interior_value(ion_source), external_rate - recombination_rate,
-                1e-15);
-    EXPECT_NEAR(first_interior_value(atom_source), recombination_rate, 1e-15);
+    const BoutReal exchange = 2.0 * (natom - nion) / timescale;
+    const BoutReal injection = 4.0 * (nth - nion) / timescale * injection_gate;
+    EXPECT_NEAR(atom_source, -exchange, 1e-15);
+    EXPECT_NEAR(ion_source, exchange + injection, 1e-15);
   }
+}
+
+/**
+ * @brief Check that a zero neutral threshold retains deficit-based ionisation
+ */
+TEST_F(LowNSourcesTest, ZeroNeutralThreshold) {
+  auto options =
+      make_test_options(0.0, 1e-7, 1e-7, "standard", "e, low_n_sources, d, d+");
+  hermes::LowNSources component("low_n_sources", options);
+  const BoutReal nth = 1e-7 * options["low_n_sources"]["floor_factor"].as<BoutReal>();
+  const BoutReal timescale = options["low_n_sources"]["timescale"].as<BoutReal>();
+  Options state;
+  set_state(state, nth, 0.5 * nth, 0.0);
+  component.transform(state);
+
+  const BoutReal expected = 0.5 * nth / timescale;
+  const Field3D ion_source =
+      get<Field3D>(state["species"][ion_species]["density_source"]);
+  const Field3D atom_source =
+      get<Field3D>(state["species"][atom_species]["density_source"]);
+  EXPECT_NEAR(first_interior_value(ion_source), expected, 1e-15);
+  EXPECT_NEAR(first_interior_value(atom_source), -expected, 1e-15);
 }

@@ -4,6 +4,7 @@
 #define PSEUDO_REACTION_H
 
 #include <algorithm>
+#include <cmath>
 #include <stdexcept>
 #include <string>
 
@@ -26,11 +27,10 @@ struct PseudoReactionSpec {
   std::string target_species;
   BoutReal density_threshold{0.0};
   BoutReal timescale{0.0};
-  std::string gate_species;
-  BoutReal gate_species_threshold{0.0};
+  std::string limiting_species;
+  BoutReal limiting_species_threshold{0.0};
   std::string boost_species;
   BoutReal boost_species_threshold{0.0};
-  bool boost_requires_deficit{false};
   bool external_src_mom_energy_enabled{true};
   std::string strategy;
   std::string electron_species_for_ext_src;
@@ -40,7 +40,7 @@ struct PseudoReactionSpec {
  * @brief Class representing a pseudo-reaction used in `LowNSources`.
  *
  * @details Uses the `Reaction` class to create sources that restore target species towards a threshold density.
- * Rates depend on the deficit of the target species and can be modified by 'gate' and 'boost' species.
+ * Rates depend on the target deficit, the limiting-species density, and any molecular boost
  *
  */
 class PseudoReaction : public Reaction {
@@ -70,18 +70,19 @@ private:
   BoutReal timescale;
   /// Species whose density is restored by the reaction
   std::string target_species;
-  /// Species whose depletion smoothly suppresses this reaction (empty string means no gating)
-  std::string gate_species;
-  /// Density at and below which the gate weight is zero
-  BoutReal gate_species_threshold;
+  /// Donor species for a conversion or corresponding neutral for external injection
+  std::string limiting_species;
+  /// Threshold density of the limiting species
+  BoutReal limiting_species_threshold;
   /// Species whose depletion boosts this reaction's rate (empty string means no boost)
   std::string boost_species;
   /// Threshold density below which boost_species enhances the reaction rate
   BoutReal boost_species_threshold;
-  /// If true, the reaction is disabled entirely if boost_species is not deficient
-  bool boost_requires_deficit;
   /// Strategy to use when generating sources
   LowNSrcsStrategy strategy;
+
+  /// Smoothly activate a rate over the first 1% of the fractional density difference
+  static BoutReal fractional_gate(BoutReal difference);
 
   ///
   RateData get_rate_standard(GuardedOptions& state);
@@ -98,11 +99,10 @@ inline PseudoReaction::PseudoReaction(Options& options, const PseudoReactionSpec
       external_src_mom_energy_enabled(spec.external_src_mom_energy_enabled),
       electron_species_for_ext_src(spec.electron_species_for_ext_src),
       density_threshold(spec.density_threshold), timescale(spec.timescale),
-      target_species(spec.target_species), gate_species(spec.gate_species),
-      gate_species_threshold(spec.gate_species_threshold),
+      target_species(spec.target_species), limiting_species(spec.limiting_species),
+      limiting_species_threshold(spec.limiting_species_threshold),
       boost_species(spec.boost_species),
       boost_species_threshold(spec.boost_species_threshold),
-      boost_requires_deficit(spec.boost_requires_deficit),
       strategy(LowNSrcsStrategyFromString(spec.strategy)) {
 
   if (this->diagnose) {
@@ -120,6 +120,24 @@ inline PseudoReaction::PseudoReaction(Options& options, const PseudoReactionSpec
 // ===================== PseudoReaction member functions ======================
 
 /**
+ * @brief Return a smooth step from zero at a nonpositive difference to one at a 1% difference
+ *
+ * All derivatives vanish at the two endpoints of the transition
+ */
+inline BoutReal PseudoReaction::fractional_gate(BoutReal difference) {
+  constexpr BoutReal width = 0.01;
+  if (difference <= 0.0) {
+    return 0.0;
+  }
+  if (difference >= width) {
+    return 1.0;
+  }
+  const BoutReal rise = std::exp(-width / difference);
+  const BoutReal fall = std::exp(-width / (width - difference));
+  return rise / (rise + fall);
+}
+
+/**
  * @brief Calculate a rate using the 'standard' strategy.
  */
 inline RateData PseudoReaction::get_rate_standard(GuardedOptions& state) {
@@ -135,26 +153,84 @@ inline RateData PseudoReaction::get_rate_standard(GuardedOptions& state) {
   RateData result({});
   result.rate = zeroFrom(n_target);
 
-  // Relax the target deficit with e-folding time [timescale], before gates and boosts.
-  //   (deficit = source = 0 when n_target >= n_thresh)
-  BOUT_FOR(i, region) {
-    const BoutReal n_deficit =
-        std::max<BoutReal>(0.0, this->density_threshold - n_target[i]);
-    result.rate[i] = n_deficit / this->timescale;
-  }
-
-  // If this reaction has a gate species, smoothly reduce the rate to zero at its threshold
-  if (!this->gate_species.empty()) {
-    // Local variable to workaround gcc dangling ref false positive
-    const GuardedOptions n_gate_opt = state["species"][this->gate_species]["density"];
-    const Field3D& n_gate = n_gate_opt.GetRef<Field3D>();
+  const bool has_limiting_species = !this->limiting_species.empty();
+  // Association still needs an atom reference density when the atomic threshold is disabled
+  const BoutReal limiting_threshold = this->type == PseudoReactionType::association
+                                              && this->limiting_species_threshold <= 0.0
+                                          ? this->density_threshold
+                                          : this->limiting_species_threshold;
+  if (!has_limiting_species || this->density_threshold <= 0.0
+      || limiting_threshold <= 0.0) {
+    // Relax the target deficit with e-folding time [timescale], before gates and boosts.
+    //   (deficit = source = 0 when n_target >= n_thresh)
     BOUT_FOR(i, region) {
-      result.rate[i] *= smooth_gate(n_gate[i] / this->gate_species_threshold, 0.2);
+      const BoutReal n_deficit =
+          std::max<BoutReal>(0.0, this->density_threshold - n_target[i]);
+      result.rate[i] = n_deficit / this->timescale;
+    }
+
+    // Fractional densities are defined only for positive thresholds
+    // In this branch, recombination uses the target deficit and any molecular boost
+    if (has_limiting_species
+        && (this->type == PseudoReactionType::ionization
+            || this->type == PseudoReactionType::external_src)) {
+      const GuardedOptions n_limiting_opt =
+          state["species"][this->limiting_species]["density"];
+      const Field3D& n_limiting = n_limiting_opt.GetRef<Field3D>();
+      BOUT_FOR(i, region) {
+        // Use saturated gate inputs when the threshold is zero
+        BoutReal ratio = 1.0;
+        if (this->limiting_species_threshold != 0.0) {
+          ratio = n_limiting[i] / this->limiting_species_threshold;
+        } else if (n_limiting[i] > 0.0) {
+          ratio = 2.0;
+        } else if (n_limiting[i] < 0.0) {
+          ratio = 0.0;
+        }
+        if (this->type == PseudoReactionType::ionization) {
+          result.rate[i] *= smooth_gate(ratio, 0.2);
+        } else if (n_limiting[i] < this->limiting_species_threshold && ratio < 1.0) {
+          result.rate[i] *=
+              smooth_gate(2.0 - ratio, 0.2) / sigmoid_map(ratio, 0.01, 1.0, 0.01);
+        } else {
+          result.rate[i] = 0.0;
+        }
+      }
+    }
+  } else {
+    // Local variable to workaround gcc dangling ref false positive
+    const GuardedOptions n_limiting_opt =
+        state["species"][this->limiting_species]["density"];
+    const Field3D& n_limiting = n_limiting_opt.GetRef<Field3D>();
+    if (this->type == PseudoReactionType::external_src) {
+      // Inject only while both species are deficient
+      const BoutReal total_threshold = this->density_threshold + limiting_threshold;
+      const BoutReal injection_scale = 2.0 * total_threshold / this->timescale;
+      BOUT_FOR(i, region) {
+        const BoutReal target_deficit = 1.0 - n_target[i] / this->density_threshold;
+        const BoutReal limiting_deficit = 1.0 - n_limiting[i] / limiting_threshold;
+        result.rate[i] = injection_scale * target_deficit
+                         * fractional_gate(target_deficit)
+                         * fractional_gate(limiting_deficit);
+      }
+    } else {
+      // Relax the difference in fractional densities on one quarter of the source timescale
+      const int consumed = -this->parser->pop_change(this->limiting_species);
+      const BoutReal stoichiometric_threshold =
+          limiting_threshold + consumed * this->density_threshold;
+      const BoutReal exchange_scale =
+          4.0 * (this->density_threshold / stoichiometric_threshold) * limiting_threshold
+          / this->timescale;
+      BOUT_FOR(i, region) {
+        const BoutReal target_fraction = n_target[i] / this->density_threshold;
+        const BoutReal difference = n_limiting[i] / limiting_threshold - target_fraction;
+        result.rate[i] = exchange_scale * difference * fractional_gate(difference)
+                         * fractional_gate(1.0 - target_fraction);
+      }
     }
   }
 
   // If this reaction has a boost species, modify the rate based on the level of its depletion.
-  // Disable reactions entirely if a boost species deficit is required (i.e. for the external ion source)
   if (!this->boost_species.empty()) {
     // Local variable to workaround gcc dangling ref false positive
     const GuardedOptions n_boost_opt = state["species"][this->boost_species]["density"];
@@ -167,11 +243,6 @@ inline RateData PseudoReaction::get_rate_standard(GuardedOptions& state) {
         // bounding the boost between 1 and 100 and avoiding division by zero)
         const BoutReal inv_boost_fac = sigmoid_map(thresh_ratio, 0.01, 1.0, 0.01);
         result.rate[i] /= inv_boost_fac;
-      }
-      if (this->boost_requires_deficit) {
-        // Some reactions (e.g. an external ion source) should only run at all while
-        // the boost species is deficient, rather than merely running un-boosted.
-        result.rate[i] *= smooth_gate(2.0 - thresh_ratio, 0.2);
       }
     }
   }
