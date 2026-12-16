@@ -1,0 +1,94 @@
+# Uniform D, D+ and D2 in a closed domain with pseudo-reactions only
+nout = 100
+timestep = 50
+MXG = 0
+
+[mesh]
+nx = 1
+ny = 50
+nz = 1
+length = 50
+dy = (length / ny)
+J = 1
+ixseps1 = -1
+ixseps2 = -1
+
+[hermes]
+components = (d+, d, d2, e, low_n_sources)
+Nnorm = 1e19
+Bnorm = 1
+Tnorm = 100
+
+[solver]
+type = pvode
+mxstep = 50000
+atol = 1e-7
+rtol = 1e-5
+
+[low_n_sources]
+floor_factor = 10
+timescale = 1000
+diagnose = true
+
+[d]
+type = (evolve_density, evolve_pressure, evolve_momentum, noflow_boundary)
+noflow_lower_y = true
+noflow_upper_y = true
+charge = 0
+AA = 2
+density_floor = 1e-6
+thermal_conduction = true
+diagnose = true
+
+[Nd]
+# Start at the atomic threshold
+function = 1e-5
+
+[Pd]
+function = 1e-6
+
+[d+]
+type = (evolve_density, evolve_pressure, evolve_momentum, noflow_boundary)
+noflow_lower_y = true
+noflow_upper_y = true
+charge = 1
+AA = 2
+density_floor = 1e-6
+thermal_conduction = true
+diagnose = true
+
+[Nd+]
+# Start at the ion threshold
+function = 1e-5
+
+[Pd+]
+function = 1e-6
+
+[d2]
+type = (evolve_density, evolve_pressure, evolve_momentum, noflow_boundary)
+noflow_lower_y = true
+noflow_upper_y = true
+charge = 0
+AA = 4
+density_floor = 5e-6
+thermal_conduction = true
+diagnose = true
+
+[Nd2]
+# Start at 10% of the molecular threshold, which is five times the atomic threshold
+function = 5e-6
+
+[Pd2]
+function = 5e-7
+
+[e]
+type = (quasineutral, evolve_pressure, zero_current, noflow_boundary)
+noflow_lower_y = true
+noflow_upper_y = true
+charge = -1
+AA = 1/1836
+thermal_conduction = true
+diagnose = true
+
+[Pe]
+function = `Pd+:function`

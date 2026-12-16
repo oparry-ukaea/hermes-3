@@ -403,6 +403,8 @@ if(HERMES_TESTS)
   hermes_add_integrated_test(1D-density)
   hermes_add_integrated_test(1D-fluid)
   hermes_add_integrated_test(1D-low-n-srcs CONFLICTS BOUT_USE_METRIC_3D)
+  hermes_add_integrated_test(1D-low-n-srcs-molecular CONFLICTS
+                             BOUT_USE_METRIC_3D)
   hermes_add_integrated_test(1D-recycling CONFLICTS BOUT_USE_METRIC_3D)
   hermes_add_integrated_test(1D-recycling-dthe CONFLICTS BOUT_USE_METRIC_3D)
   hermes_add_integrated_test(1D-sheath-insulating CONFLICTS BOUT_USE_METRIC_3D
