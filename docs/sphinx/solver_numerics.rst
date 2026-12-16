@@ -500,8 +500,8 @@ together with the associated momentum and energy transfers. They do not impose a
 hard lower bound on density. For a conversion between a donor and target species,
 the source varies smoothly with the difference in their fractional densities.
 Define :math:`f_s = n_s / n_{s,\mathrm{thresh}}` and let :math:`G(x)` rise
-smoothly from zero at :math:`x=0` to one at :math:`x=0.01`. The rate before
-any molecular boost is
+smoothly from zero at :math:`x=0` to one at :math:`x=0.01`. The base rate before
+boosts and limits is
 
 .. math::
 
@@ -549,6 +549,13 @@ strings in parentheses for a simulation including :math:`H`, :math:`H^+`, :math:
   * ``Available when`` a neutral and its (singly charged, positive) ion are present; an electron species is also required in the simulation state.
   * ``Triggered when`` the neutral (atom or molecule) population is deficient and the ion has a higher fraction of its own threshold.
   * ``Boosted when`` the product species is an atom and the corresponding molecular species (if present) is also depleted.
+  * With positive ion and neutral thresholds, the rate after any boost is smoothly
+    capped at the local external ion injection rate plus a drawdown from the ion
+    density above 80% of its threshold. The drawdown is the ion surplus divided by
+    the source timescale, tapered over the first 1% of the ion threshold above the
+    reserve. At or below the reserve, recombination consumes at most the paired
+    injection rate. For a positive budget :math:`B`, the capped rate is
+    :math:`B \tanh(R_{\mathrm{boosted}} / B)`. With zero budget, the rate is zero.
 
 * **Ionisation** (:math:`H \to H^+ + e` and :math:`H_2 \to H_2^+ + e`):
 
@@ -580,7 +587,7 @@ Choosing the restoration timescale
 The :code:`timescale` option controls how rapidly pseudo-reactions restore species densities towards
 their threshold(s). User-supplied values must be in normalised code units; the default corresponds
 to :math:`10^{-5}` s. Ionisation, recombination and association relax the difference in fractional densities
-on :code:`timescale / 4` before tapering and any molecular boost. The paired external source scales
+on :code:`timescale / 4` before tapering, boosts and limits. The paired external source scales
 as twice the sum of the thresholds divided by :code:`timescale`, multiplied by the fractional ion
 deficit and the two tapers. Ion-neutral pairs with a nonpositive threshold use the deficit-based rates.
 For ion-only injection, :code:`timescale` is the

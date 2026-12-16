@@ -84,6 +84,10 @@ private:
   /// Smoothly activate a rate over the first 1% of the fractional density difference
   static BoutReal fractional_gate(BoutReal difference);
 
+  /// Calculate the external ion source for a pair with positive thresholds
+  BoutReal paired_injection_rate(BoutReal ion_fraction, BoutReal neutral_fraction,
+                                 BoutReal total_threshold) const;
+
   ///
   RateData get_rate_standard(GuardedOptions& state);
 };
@@ -135,6 +139,22 @@ inline BoutReal PseudoReaction::fractional_gate(BoutReal difference) {
   const BoutReal rise = std::exp(-width / difference);
   const BoutReal fall = std::exp(-width / (width - difference));
   return rise / (rise + fall);
+}
+
+/**
+ * @brief Calculate local ion injection from the fractional ion and neutral densities
+ *
+ * The total threshold is the sum of the thresholds of the ion and neutral species
+ * Injection and the recombination budget evaluate this rate from the same densities
+ */
+inline BoutReal PseudoReaction::paired_injection_rate(BoutReal ion_fraction,
+                                                      BoutReal neutral_fraction,
+                                                      BoutReal total_threshold) const {
+  const BoutReal ion_deficit = 1.0 - ion_fraction;
+  const BoutReal neutral_deficit = 1.0 - neutral_fraction;
+  const BoutReal injection_scale = 2.0 * total_threshold / this->timescale;
+  return injection_scale * ion_deficit * fractional_gate(ion_deficit)
+         * fractional_gate(neutral_deficit);
 }
 
 /**
@@ -205,13 +225,10 @@ inline RateData PseudoReaction::get_rate_standard(GuardedOptions& state) {
     if (this->type == PseudoReactionType::external_src) {
       // Inject only while both species are deficient
       const BoutReal total_threshold = this->density_threshold + limiting_threshold;
-      const BoutReal injection_scale = 2.0 * total_threshold / this->timescale;
       BOUT_FOR(i, region) {
-        const BoutReal target_deficit = 1.0 - n_target[i] / this->density_threshold;
-        const BoutReal limiting_deficit = 1.0 - n_limiting[i] / limiting_threshold;
-        result.rate[i] = injection_scale * target_deficit
-                         * fractional_gate(target_deficit)
-                         * fractional_gate(limiting_deficit);
+        result.rate[i] =
+            paired_injection_rate(n_target[i] / this->density_threshold,
+                                  n_limiting[i] / limiting_threshold, total_threshold);
       }
     } else {
       // Relax the difference in fractional densities on one quarter of the source timescale
@@ -243,6 +260,28 @@ inline RateData PseudoReaction::get_rate_standard(GuardedOptions& state) {
         // bounding the boost between 1 and 100 and avoiding division by zero)
         const BoutReal inv_boost_fac = sigmoid_map(thresh_ratio, 0.01, 1.0, 0.01);
         result.rate[i] /= inv_boost_fac;
+      }
+    }
+  }
+
+  if (this->type == PseudoReactionType::recombination && has_limiting_species
+      && this->density_threshold > 0.0 && limiting_threshold > 0.0) {
+    const GuardedOptions n_ion_opt = state["species"][this->limiting_species]["density"];
+    const Field3D& n_ion = n_ion_opt.GetRef<Field3D>();
+    const BoutReal total_threshold = this->density_threshold + limiting_threshold;
+    constexpr BoutReal ion_reserve_fraction = 0.8;
+    const BoutReal drawdown_scale = limiting_threshold / this->timescale;
+    BOUT_FOR(i, region) {
+      if (result.rate[i] > 0.0) {
+        const BoutReal ion_fraction = n_ion[i] / limiting_threshold;
+        const BoutReal neutral_fraction = n_target[i] / this->density_threshold;
+        const BoutReal injection =
+            paired_injection_rate(ion_fraction, neutral_fraction, total_threshold);
+        // Spend at most the injection rate plus a smooth drawdown above the ion reserve
+        const BoutReal surplus = ion_fraction - ion_reserve_fraction;
+        const BoutReal budget =
+            injection + drawdown_scale * surplus * fractional_gate(surplus);
+        result.rate[i] = budget > 0.0 ? budget * std::tanh(result.rate[i] / budget) : 0.0;
       }
     }
   }

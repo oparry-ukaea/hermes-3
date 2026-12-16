@@ -383,7 +383,10 @@ TEST_F(LowNSourcesTest, ParticleConservingSourceMagnitudes) {
   const BoutReal inv_boost =
       0.01 + 0.99 / (1.0 + std::exp(-(mol_thresh_ratio - 0.505) / 0.01));
   const BoutReal recomb_boost_fac = 1.0 / inv_boost;
-  const BoutReal recomb_rate = 2.0 * (nion - natom) / timescale * recomb_boost_fac;
+  const BoutReal boosted_recombination =
+      2.0 * (nion - natom) / timescale * recomb_boost_fac;
+  const BoutReal budget = (nion - 0.8 * nth) / timescale;
+  const BoutReal recomb_rate = budget * std::tanh(boosted_recombination / budget);
   // Ions are depleted by recombination
   const BoutReal expected_ion_source = -recomb_rate;
   // Association responds to the difference in fractional atom and molecule densities
@@ -583,9 +586,12 @@ TEST_F(LowNSourcesTest, PseudoReactionsUseConfiguredElectronSpecies) {
         density_floor * lownsrc_options["floor_factor"].as<BoutReal>();
     const BoutReal density_above_threshold = 2.0 * density_threshold;
     const BoutReal density_below_threshold = 0.75 * density_threshold;
-    const BoutReal expected_rate = 2.0
-                                   * (density_above_threshold - density_below_threshold)
-                                   / lownsrc_options["timescale"].as<BoutReal>();
+    const BoutReal timescale = lownsrc_options["timescale"].as<BoutReal>();
+    const BoutReal exchange =
+        2.0 * (density_above_threshold - density_below_threshold) / timescale;
+    const BoutReal budget =
+        (density_above_threshold - 0.8 * density_threshold) / timescale;
+    const BoutReal recombination = budget * std::tanh(exchange / budget);
     hermes::LowNSources component("low_n_sources", options);
 
     // Test scenarios
@@ -602,7 +608,7 @@ TEST_F(LowNSourcesTest, PseudoReactionsUseConfiguredElectronSpecies) {
       auto& species = state["species"];
       component.transform(state);
 
-      const BoutReal expected = ionizing ? expected_rate : -expected_rate;
+      const BoutReal expected = ionizing ? exchange : -recombination;
       EXPECT_TRUE(IsFieldEqual(getNonFinal<Field3D>(species[electron]["density_source"]),
                                expected, "RGN_NOBNDRY"));
       EXPECT_TRUE(
@@ -661,10 +667,42 @@ TEST_F(LowNSourcesTest, EffectOfExternalIonSource) {
     const BoutReal atom_source = first_interior_value(
         get<Field3D>(state["species"][atom_species]["density_source"]));
 
-    const BoutReal exchange = 2.0 * (natom - nion) / timescale;
     const BoutReal injection = 4.0 * (nth - nion) / timescale * injection_gate;
+    BoutReal exchange = 2.0 * (natom - nion) / timescale;
+    if (exchange < 0.0) {
+      exchange = injection * std::tanh(exchange / injection);
+    }
     EXPECT_NEAR(atom_source, -exchange, 1e-15);
     EXPECT_NEAR(ion_source, exchange + injection, 1e-15);
+  }
+}
+
+/**
+ * @brief Check the boosted recombination budget below the ion reserve and without injection
+ */
+TEST_F(LowNSourcesTest, RecombinationUsesInjectionAndIonSurplus) {
+  constexpr BoutReal nfloor = 1e-7;
+  auto options = make_test_options(nfloor, nfloor, nfloor);
+  hermes::LowNSources component("low_n_sources", options);
+  const BoutReal nth = nfloor * options["low_n_sources"]["floor_factor"].as<BoutReal>();
+  const BoutReal timescale = options["low_n_sources"]["timescale"].as<BoutReal>();
+
+  for (const auto& [ion_fraction, injection, budget] :
+       {std::make_tuple(0.6, 1.6, 1.6), std::make_tuple(0.8, 0.8, 0.8),
+        std::make_tuple(0.9, 0.4, 0.5), std::make_tuple(1.0, 0.0, 0.2)}) {
+    SCOPED_TRACE(ion_fraction);
+    Options state;
+    set_state(state, 0.5 * nth, ion_fraction * nth, 0.0);
+    component.transform(state);
+    const BoutReal ion_source = first_interior_value(
+        get<Field3D>(state["species"][ion_species]["density_source"]));
+    // Association transfers atoms to molecules without contributing to the ion source
+    const BoutReal recombination = injection - ion_source * timescale / nth;
+    EXPECT_NEAR(recombination, budget, 1e-9);
+    EXPECT_GT(recombination, 0.0);
+    if (ion_fraction <= 0.8) {
+      EXPECT_GE(ion_source * timescale / nth, -1e-14);
+    }
   }
 }
 
